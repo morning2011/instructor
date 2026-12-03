@@ -64,6 +64,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - OpenAI-compatible and Cohere JSON modes join text blocks while ignoring reasoning blocks. Responses API token counts contribute to retry totals, and fenced JSON validates through the compatibility parser.
 - Reserved TypedDict keys survive schema and cache round trips. Collection response types and Iterable scalar items return native values. Response-schema wrappers are reused without keeping dynamic input models alive.
 - Update provider SDKs and developer tooling, with Python 3.9-compatible core and example pins and separate OpenAI 2.x and 3.x installation coverage.
+- LLM validators that call the model again during Pydantic validation now report their usage into the enclosing retry attempt: sync and async paths fold successful and failed nested calls into the outer cumulative total, each nested invocation's internal retries are counted once, `completion:usage` events and `token_budget` enforcement include the nested tokens, and validation error propagation is unchanged.
 
 ### Changed
 

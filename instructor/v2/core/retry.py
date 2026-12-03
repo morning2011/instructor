@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Generator
+from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -45,6 +46,10 @@ from instructor.v2.core.usage import (
     has_compatible_usage,
     update_total_usage,
 )
+from instructor.v2.core.usage_context import (
+    nested_validation_usage,
+    report_nested_usage,
+)
 from instructor.v2.core.exceptions import RegistryValidationMixin
 from instructor.v2.core.registry import mode_registry
 
@@ -79,6 +84,24 @@ def _attempt_metadata(
         "max_attempts": max_attempts,
         "is_last_attempt": is_last_attempt,
     }
+
+
+def _emit_merged_usage_event(
+    snapshot: Any,
+    *,
+    hooks: Hooks | None,
+    usage_complete: bool,
+    attempt_number: int,
+) -> None:
+    """Emit the post-validation cumulative usage snapshot for one attempt.
+
+    The pre-parse ``completion:usage`` event covers only the outer response;
+    this re-emission carries nested validator usage once it has been folded
+    into the attempt total. No event is emitted when usage metadata was
+    incomplete, matching the existing usage-event contract.
+    """
+    if hooks is not None and usage_complete:
+        hooks.emit_completion_usage(snapshot, attempt_number=attempt_number)
 
 
 def _finalize_parsed_response(
@@ -274,31 +297,50 @@ def retry_sync_v2(
                 # Parse response using registry
                 try:
                     stream = kwargs.get("stream", False)
-                    parsed = handlers.response_parser(
-                        response=response,
-                        response_model=response_model,
-                        validation_context=context,
-                        strict=strict,
-                        stream=stream,
-                        is_async=False,
+
+                    # Bind per-attempt values eagerly so the scope callback
+                    # does not close over loop-rebound variables.
+                    emit_merged_usage = partial(
+                        _emit_merged_usage_event,
+                        hooks=hooks,
+                        usage_complete=usage_complete,
+                        attempt_number=attempt_number,
                     )
-                    if (
-                        stream
-                        and isinstance(parsed, Generator)
-                        and isinstance(response_model, type)
-                        and issubclass(response_model, PartialBase)
+
+                    # Validation may invoke nested model calls (e.g.
+                    # llm_validator). The scope collects their settled usage
+                    # and folds each nested aggregate into total_usage before
+                    # the parse-error/budget handling below runs.
+                    with nested_validation_usage(
+                        total_usage,
+                        emit_usage=emit_merged_usage,
                     ):
-                        # Retry before exposing a snapshot. Replaying a stream
-                        # after delivery would duplicate the caller's output.
-                        try:
-                            first = next(parsed)
-                        except StopIteration:
-                            pass
-                        else:
-                            replay = _replay_first_partial(first, parsed)
-                            # Enter cleanup even if closed before iteration.
-                            next(replay)
-                            parsed = replay
+                        parsed = handlers.response_parser(
+                            response=response,
+                            response_model=response_model,
+                            validation_context=context,
+                            strict=strict,
+                            stream=stream,
+                            is_async=False,
+                        )
+                        if (
+                            stream
+                            and isinstance(parsed, Generator)
+                            and isinstance(response_model, type)
+                            and issubclass(response_model, PartialBase)
+                        ):
+                            # Retry before exposing a snapshot. Replaying a stream
+                            # after delivery would duplicate the caller's output.
+                            try:
+                                first = next(parsed)
+                            except StopIteration:
+                                pass
+                            else:
+                                replay = _replay_first_partial(first, parsed)
+                                # Enter cleanup even if closed before iteration.
+                                next(replay)
+                                parsed = replay
+
                     logger.debug(
                         f"Successfully parsed response on attempt "
                         f"{attempt.retry_state.attempt_number}"
@@ -395,6 +437,11 @@ def retry_sync_v2(
             create_kwargs=kwargs,
             failed_attempts=failed_attempts,
         ) from e
+    finally:
+        # If this loop runs inside another attempt's validation phase (a
+        # validator-driven nested call), hand its settled aggregate to that
+        # outer scope exactly once. Top-level calls have no collector.
+        report_nested_usage(total_usage)
 
     # A custom retry policy can finish without re-raising its last error.
     logger.error("Unexpected code path in retry_sync_v2")
@@ -595,14 +642,28 @@ async def retry_async_v2(
                 # Parse response using registry
                 try:
                     stream = kwargs.get("stream", False)
-                    parsed = handlers.response_parser(
-                        response=response,
-                        response_model=response_model,
-                        validation_context=context,
-                        strict=strict,
-                        stream=stream,
-                        is_async=True,
+
+                    emit_merged_usage = partial(
+                        _emit_merged_usage_event,
+                        hooks=hooks,
+                        usage_complete=usage_complete,
+                        attempt_number=attempt_number,
                     )
+
+                    # ContextVar propagation is task-local, so nested async
+                    # calls awaited from the parser report into this scope too.
+                    with nested_validation_usage(
+                        total_usage,
+                        emit_usage=emit_merged_usage,
+                    ):
+                        parsed = handlers.response_parser(
+                            response=response,
+                            response_model=response_model,
+                            validation_context=context,
+                            strict=strict,
+                            stream=stream,
+                            is_async=True,
+                        )
                     logger.debug(
                         f"Successfully parsed response on attempt "
                         f"{attempt.retry_state.attempt_number}"
@@ -699,6 +760,10 @@ async def retry_async_v2(
             create_kwargs=kwargs,
             failed_attempts=failed_attempts,
         ) from e
+    finally:
+        # Report this loop's settled aggregate to an enclosing validation
+        # scope (nested validator-driven call in the async path) exactly once.
+        report_nested_usage(total_usage)
 
     # A custom retry policy can finish without re-raising its last error.
     logger.error("Unexpected code path in retry_async_v2")

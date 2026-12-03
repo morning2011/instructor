@@ -123,6 +123,56 @@ def _response_usage_as_completion(response_usage: Any) -> Any:
     )
 
 
+def merge_usage_total(nested_total: Any, total_usage: Any) -> bool:
+    """Fold a nested call's settled cumulative usage into an outer total.
+
+    Validators such as ``llm_validator`` invoke the model again while an
+    outer retry attempt is parsing its response.  The nested retry loop
+    already accumulates every one of its own attempts into ``nested_total``,
+    so that aggregate is folded into ``total_usage`` exactly once per nested
+    invocation (inner retries are never added per attempt here).
+
+    Returns:
+        True when the outer total's token count increased.
+    """
+    if nested_total is None or total_usage is None:
+        return False
+
+    before = _usage_total_tokens(total_usage)
+
+    if isinstance(nested_total, BaseModel) and isinstance(total_usage, BaseModel):
+        _accumulate_models(nested_total, total_usage)
+    else:
+        # Defensive fallback for plain namespace-style usage doubles.
+        for field_name in (
+            "total_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+            "input_tokens",
+            "output_tokens",
+        ):
+            nested_value = getattr(nested_total, field_name, None)
+            if not _is_numeric(nested_value):
+                continue
+            current_value = getattr(total_usage, field_name, 0)
+            current_number = (
+                cast(Real, current_value) if _is_numeric(current_value) else 0
+            )
+            try:
+                setattr(
+                    total_usage,
+                    field_name,
+                    current_number + cast(Real, nested_value),
+                )
+            except (AttributeError, ValueError):
+                pass
+
+    after = _usage_total_tokens(total_usage)
+    if before is None:
+        return after is not None
+    return after is not None and after > before
+
+
 def has_compatible_usage(response: object, total_usage: object) -> bool:
     """Return whether a response exposes usage supported by the accumulator."""
     response_usage = getattr(response, "usage", None)
