@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ## [Unreleased]
 
 ### Fixed
+- **JSON/MD_JSON extraction**: Citation markers appended after a Markdown JSON answer (for example a ```` ```json ```` block followed by `Source: [1]` or `[1](https://...)`) are no longer selected as the answer; fragment selection skips reference-label arrays while keeping last-valid-JSON injection protection and the 1 MiB / 128-level / linear-work bounds. Single-model MD_JSON streams now deliver the fenced JSON chunk-by-chunk as it arrives (Partial snapshots update during the stream) instead of buffering the whole response until completion; the multi-candidate and plain-JSON stream delivery semantics are unchanged.
 - **CLI**: `instructor files download` uses `files.content` and writes raw bytes; `files list` reads every page; `files delete` and `jobs cancel` exit nonzero on failure. ([#2979](https://github.com/567-labs/instructor/issues/2979), [#2984](https://github.com/567-labs/instructor/issues/2984))
 - **CLI (Anthropic batch)**: `batch download-file` and `batch results` keep the existing file when the result stream fails.
 - **Batch (OpenAI)**: Result downloads replace the destination atomically, in-memory uploads are named `batch.jsonl`, cancelled batches return partial results, and stopped batches with no finished requests return immediately. ([#3008](https://github.com/567-labs/instructor/issues/3008), [#2996](https://github.com/567-labs/instructor/issues/2996))

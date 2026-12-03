@@ -75,13 +75,22 @@ async def test_md_json_grouping_preserves_public_chunks_and_final_selection(
         AnthropicJSONHandler(),
     ],
 )
-async def test_single_model_waits_for_the_last_valid_object(handler: Any) -> None:
+async def test_single_model_stream_delivers_fenced_target(handler: Any) -> None:
+    # The complete-response selector keeps last-valid-wins (injection
+    # protection): the trailing bare object is still the selected span when
+    # the whole text is available to extract_json_from_codeblock.
     chunks = [
         'example {"wrong":true}\n```json\n{"value":1}\n```\n',
         'final {"value":',
         '2} {"unfinished":',
     ]
     assert extract_json_from_codeblock("".join(chunks)) == '{"value":2}'
+
+    # Incremental single-model streaming commits to the Markdown fence target:
+    # the fenced {"value":1} is delivered as soon as its chunk arrives, while
+    # prose and JSON after the closing fence (including citation-like tails)
+    # are not appended. Chunk-sized events therefore yield one snapshot with
+    # the fenced value, for both sync and async handler streams.
     events = [event(chunk) for chunk in chunks]
     sync_results = list(
         handler.parse_response(iter(events), Partial[Answer], stream=True)
@@ -92,8 +101,8 @@ async def test_single_model_waits_for_the_last_valid_object(handler: Any) -> Non
             async_items(events), Partial[Answer], stream=True
         )
     ]
-    assert [item.value for item in sync_results] == [2]
-    assert [item.value for item in async_results] == [2]
+    assert [item.value for item in sync_results] == [1]
+    assert [item.value for item in async_results] == [1]
 
 
 @pytest.mark.asyncio
