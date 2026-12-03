@@ -113,10 +113,22 @@ def reask_vertexai_tools(
 ):
     """Build a VertexAI tool reask payload after validation failure."""
     kwargs = kwargs.copy()
-    reask_msgs = [
-        response.candidates[0].content,
-        vertexai_function_response_parser(response, exception),
-    ]
+    from instructor.v2.dsl.parallel import (
+        get_parallel_outcomes,
+        vertexai_parallel_reask_parts,
+    )
+
+    outcomes = get_parallel_outcomes(exception)
+    if outcomes is not None:
+        # Emit one function response per function call so accepted calls keep
+        # their identity and rejected ones receive their own error, instead of
+        # collapsing every call onto the first part.
+        correction = _gm().Content(
+            parts=vertexai_parallel_reask_parts(exception, outcomes)
+        )
+    else:
+        correction = vertexai_function_response_parser(response, exception)
+    reask_msgs = [response.candidates[0].content, correction]
     kwargs["contents"].extend(reask_msgs)
     return kwargs
 

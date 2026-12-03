@@ -467,24 +467,42 @@ class AnthropicToolsHandler(AnthropicHandlerBase):
 
         reask_msgs = [{"role": "assistant", "content": assistant_content}]
         if tool_use_ids:
-            error_content = (
-                "Validation Error found:\n"
-                f"{exception}\nRecall the function correctly, fix the errors"
+            from instructor.v2.dsl.parallel import (
+                anthropic_parallel_reask_content,
+                get_parallel_outcomes,
             )
-            reask_msgs.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": tool_use_id,
-                            "content": error_content,
-                            "is_error": True,
-                        }
-                        for tool_use_id in tool_use_ids
-                    ],
-                }
-            )
+
+            if (outcomes := get_parallel_outcomes(exception)) is not None:
+                # Attribute each tool_use its own result: accepted calls are
+                # confirmed with is_error=False, rejected calls carry their
+                # specific error with is_error=True.
+                reask_msgs.append(
+                    {
+                        "role": "user",
+                        "content": anthropic_parallel_reask_content(
+                            exception, outcomes
+                        ),
+                    }
+                )
+            else:
+                error_content = (
+                    "Validation Error found:\n"
+                    f"{exception}\nRecall the function correctly, fix the errors"
+                )
+                reask_msgs.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": error_content,
+                                "is_error": True,
+                            }
+                            for tool_use_id in tool_use_ids
+                        ],
+                    }
+                )
         else:
             reask_msgs.append(
                 {

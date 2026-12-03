@@ -36,7 +36,7 @@ from instructor.v2.dsl.iterable import IterableBase
 from instructor.v2.dsl.parallel import (
     ParallelBase as ParallelBase,
     ParallelModel,
-    model_for_tool_name,
+    get_parallel_outcomes,
 )
 from instructor.v2.dsl.simple_type import AdapterBase as AdapterBase
 from instructor.v2.core.multimodal import convert_messages as convert_messages_v1
@@ -345,19 +345,27 @@ class MistralToolsHandler(MistralHandlerBase):
                     ),
                 }
             )
+        elif (outcomes := get_parallel_outcomes(exception)) is not None:
+            # Give every parallel tool call its own result rather than copying
+            # the aggregate error onto each one.
+            from instructor.v2.dsl.parallel import openai_parallel_reask_messages
 
-        for tool_call in tool_calls:
-            reask_msgs.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "name": tool_call.function.name,
-                    "content": (
-                        f"Validation Error found:\n{exception}\n"
-                        "Recall the function correctly, fix the errors"
-                    ),
-                }
+            reask_msgs.extend(
+                openai_parallel_reask_messages(tool_calls, exception, outcomes)
             )
+        else:
+            for tool_call in tool_calls:
+                reask_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_call.function.name,
+                        "content": (
+                            f"Validation Error found:\n{exception}\n"
+                            "Recall the function correctly, fix the errors"
+                        ),
+                    }
+                )
 
         kwargs["messages"].extend(reask_msgs)
         return kwargs
@@ -394,23 +402,22 @@ class MistralToolsHandler(MistralHandlerBase):
                 cast(Any, response_model)
             ).registry
             message = self._require_choice_message(response)
-            results = []
-            for tool_call in message.tool_calls or []:
-                model_class = model_for_tool_name(
-                    type_registry,
+            from instructor.v2.dsl.parallel import validate_parallel_calls
+
+            outcomes = validate_parallel_calls(
+                registry=type_registry,
+                calls=message.tool_calls or [],
+                extract=lambda tool_call: (
+                    tool_call.id,
                     tool_call.function.name,
-                    mode=self.mode,
-                    raw_response=response,
-                )
-                args = tool_call.function.arguments
-                if isinstance(args, dict):
-                    args = json.dumps(args)
-                results.append(
-                    model_class.model_validate_json(
-                        args, context=validation_context, strict=strict
-                    )
-                )
-            return iter(results)
+                    tool_call.function.arguments,
+                ),
+                mode=self.mode,
+                raw_response=response,
+                validation_context=validation_context,
+                strict=strict,
+            )
+            return iter(outcome.result for outcome in outcomes)
 
         # Standard tool call parsing
         json_str = self._extract_tool_call_json(response)

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Generator, Iterable
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from pydantic import BaseModel
 
@@ -12,7 +11,7 @@ from instructor.v2.core.mode import Mode
 from instructor.v2.dsl.parallel import (
     ParallelBase,
     get_types_array,
-    model_for_tool_name,
+    validate_parallel_calls,
 )
 
 T = TypeVar("T", bound=BaseModel)
@@ -33,24 +32,28 @@ class VertexAIParallelBase(ParallelBase[T]):
         if not response or not response.candidates:
             return (result for result in ())
 
-        results = []
+        function_parts: list[Any] = []
         for candidate in response.candidates:
             if not candidate.content or not candidate.content.parts:
                 continue
             for part in candidate.content.parts:
                 if hasattr(part, "function_call") and part.function_call is not None:
-                    name = part.function_call.name
-                    arguments = part.function_call.args
-                    model = model_for_tool_name(
-                        self.registry, name, mode=mode, raw_response=response
-                    )
-                    json_str = json.dumps(arguments)
-                    results.append(
-                        model.model_validate_json(
-                            json_str, context=validation_context, strict=strict
-                        )
-                    )
-        return (result for result in results)
+                    function_parts.append(part)
+
+        outcomes = validate_parallel_calls(
+            registry=self.registry,
+            calls=function_parts,
+            extract=lambda part: (
+                None,
+                part.function_call.name,
+                part.function_call.args,
+            ),
+            mode=mode,
+            raw_response=response,
+            validation_context=validation_context,
+            strict=strict,
+        )
+        return (cast(T, outcome.result) for outcome in outcomes)
 
 
 def VertexAIParallelModel(typehint: type[Iterable[T]]) -> VertexAIParallelBase[T]:

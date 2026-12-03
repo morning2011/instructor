@@ -38,7 +38,7 @@ from instructor.v2.dsl.partial import PartialBase
 from instructor.v2.dsl.parallel import (
     ParallelBase as ParallelBase,
     ParallelModel,
-    model_for_tool_name,
+    get_parallel_outcomes,
 )
 from instructor.v2.dsl.simple_type import AdapterBase as AdapterBase
 from instructor.v2.core.multimodal import convert_messages as convert_messages_v1
@@ -210,18 +210,28 @@ def reask_tools(
                 ),
             }
         )
-    for tool_call in tool_calls:
-        reask_msgs.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "name": tool_call.function.name,
-                "content": (
-                    f"Validation Error found:\n{exception}\n"
-                    "Recall the function correctly, fix the errors"
-                ),
-            }
+    elif (outcomes := get_parallel_outcomes(exception)) is not None:
+        # Parallel response: give every tool call its own result instead of
+        # copying one aggregate error onto all calls. Accepted calls get a
+        # success message, rejected calls get their specific error.
+        from instructor.v2.dsl.parallel import openai_parallel_reask_messages
+
+        reask_msgs.extend(
+            openai_parallel_reask_messages(tool_calls, exception, outcomes)
         )
+    else:
+        for tool_call in tool_calls:
+            reask_msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "content": (
+                        f"Validation Error found:\n{exception}\n"
+                        "Recall the function correctly, fix the errors"
+                    ),
+                }
+            )
     kwargs["messages"].extend(reask_msgs)
     return kwargs
 
@@ -1195,7 +1205,6 @@ class OpenAIParallelToolsHandler(OpenAIHandlerBase):
             cast(Any, response_model)
         ).registry
 
-        results = []
         tool_calls = choices[0].message.tool_calls
         if not tool_calls:
             raise ResponseParsingError(
@@ -1203,24 +1212,22 @@ class OpenAIParallelToolsHandler(OpenAIHandlerBase):
                 mode="PARALLEL_TOOLS",
                 raw_response=response,
             )
-        for tool_call in tool_calls:
-            name = tool_call.function.name
-            args = tool_call.function.arguments
-            model_class = model_for_tool_name(
-                type_registry,
-                name,
-                mode=self.mode,
-                raw_response=response,
-            )
-            results.append(
-                model_class.model_validate_json(
-                    args,
-                    context=validation_context,
-                    strict=strict,
-                )
-            )
+        from instructor.v2.dsl.parallel import validate_parallel_calls
 
-        return iter(results)
+        outcomes = validate_parallel_calls(
+            registry=type_registry,
+            calls=tool_calls,
+            extract=lambda tool_call: (
+                tool_call.id,
+                tool_call.function.name,
+                tool_call.function.arguments,
+            ),
+            mode=self.mode,
+            raw_response=response,
+            validation_context=validation_context,
+            strict=strict,
+        )
+        return iter(outcome.result for outcome in outcomes)
 
 
 @register_mode_handler([Provider.OPENAI, Provider.AZURE_OPENAI], Mode.RESPONSES_TOOLS)

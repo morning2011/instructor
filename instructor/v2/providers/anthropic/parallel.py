@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Generator, Iterable
 from typing import Any, TypeVar, cast, overload
 
@@ -13,7 +12,7 @@ from instructor.v2.core.mode import Mode
 from instructor.v2.dsl.parallel import (
     ParallelBase,
     get_types_array,
-    model_for_tool_name,
+    validate_parallel_calls,
 )
 
 T = TypeVar("T", bound=BaseModel)
@@ -38,21 +37,25 @@ class AnthropicParallelBase(ParallelBase[T]):
         if not response or not hasattr(response, "content"):
             return (result for result in ())
 
-        results = []
-        for content in response.content:
-            if getattr(content, "type", None) == "tool_use":
-                name = content.name
-                arguments = content.input
-                model = model_for_tool_name(
-                    self.registry, name, mode=mode, raw_response=response
-                )
-                json_str = json.dumps(arguments)
-                results.append(
-                    model.model_validate_json(
-                        json_str, context=validation_context, strict=strict
-                    )
-                )
-        return (result for result in results)
+        tool_uses = [
+            content
+            for content in response.content
+            if getattr(content, "type", None) == "tool_use"
+        ]
+        outcomes = validate_parallel_calls(
+            registry=self.registry,
+            calls=tool_uses,
+            extract=lambda content: (
+                getattr(content, "id", None),
+                content.name,
+                content.input,
+            ),
+            mode=mode,
+            raw_response=response,
+            validation_context=validation_context,
+            strict=strict,
+        )
+        return (cast(T, outcome.result) for outcome in outcomes)
 
 
 @overload

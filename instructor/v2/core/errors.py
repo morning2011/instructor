@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from textwrap import dedent
 from logging import Logger
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 from typing_extensions import Self
 from jinja2 import Template
+from pydantic import ValidationError as PydanticValidationError
+from pydantic_core import InitErrorDetails
 
 
 def log_provider_initialization_error(
@@ -580,6 +583,185 @@ class ResponseParsingError(ValueError, InstructorError):
         self.raw_response = raw_response
         context = f" (mode: {mode})" if mode else ""
         super().__init__(f"{message}{context}", *args, **kwargs)
+
+
+@dataclass
+class ToolCallOutcome:
+    """Per-call result of validating one tool call in a parallel response.
+
+    Attributes:
+        tool_call_id: Provider-issued id of the tool call (e.g. OpenAI's
+            ``tool_call.id`` or Anthropic's ``tool_use.id``). May be ``None``
+            for providers without ids, in which case ``name``/``index``
+            preserve the call's identity.
+        name: Tool/function name the model invoked, including names that do
+            not match any registered model (unknown tools).
+        index: Position of the call within the response, so calls can be
+            re-associated even when ids or names repeat.
+        accepted: Whether the call parsed into its registered model.
+        result: The validated Pydantic instance for accepted calls.
+        error: The validation/parsing exception for rejected calls.
+    """
+
+    tool_call_id: str | None
+    name: str | None
+    index: int
+    accepted: bool
+    result: Any | None = None
+    error: Exception | None = None
+
+    @property
+    def rejected(self) -> bool:
+        return not self.accepted
+
+
+def summarize_parallel_outcomes(outcomes: list[ToolCallOutcome]) -> str:
+    """Build a human-readable summary of per-call parallel validation results."""
+    lines: list[str] = []
+    for outcome in outcomes:
+        identity = outcome.name or "unnamed tool call"
+        if outcome.tool_call_id:
+            identity = f"{identity} (id={outcome.tool_call_id})"
+        if outcome.accepted:
+            lines.append(f"- call {outcome.index} {identity}: accepted")
+        else:
+            lines.append(f"- call {outcome.index} {identity}: {outcome.error}")
+    return "\n".join(lines)
+
+
+class ParallelValidationError(PydanticValidationError):
+    """Aggregate Pydantic validation error for a parallel tool-call response.
+
+    This is a Pydantic :class:`~pydantic.ValidationError` (so existing
+    ``except ValidationError`` handling and the retry machinery keep working)
+    that additionally carries the outcome of *every* tool call in the
+    response on its ``outcomes`` attribute. Reask handlers use ``outcomes`` to
+    attach each call's own result to its own retry message, instead of
+    copying one error onto every call. Accepted calls keep an accepted
+    (non-error) result, and calls invoking unknown tool names retain their
+    original name and id.
+
+    Only raised when every rejected call failed Pydantic validation. Unknown
+    tool names and other structural parsing failures raise
+    :class:`ParallelResponseParsingError` instead, preserving the historical
+    ``ResponseParsingError`` contract for those cases.
+
+    Attributes:
+        outcomes: One :class:`ToolCallOutcome` per tool call, in response
+            order. At least one outcome is rejected when this is raised.
+        mode: Mode that was active when validation failed, if available.
+        raw_response: Full provider response, when available.
+    """
+
+    outcomes: list[ToolCallOutcome]
+    mode: str | None
+    raw_response: Any | None
+
+
+class ParallelResponseParsingError(ResponseParsingError):
+    """Parallel response failure caused by structural/unknown-tool errors.
+
+    Mirrors :class:`ParallelValidationError` for failures that are not
+    Pydantic field errors, such as a tool name that matches no registered
+    model. Inherits from :class:`ResponseParsingError` so existing callers
+    that catch structural parse failures (and inspect ``raw_response``) keep
+    working, while ``outcomes`` lets reask handlers attribute feedback to the
+    individual call that failed.
+    """
+
+    def __init__(
+        self,
+        outcomes: list[ToolCallOutcome],
+        *args: Any,
+        mode: str | None = None,
+        raw_response: Any | None = None,
+        **kwargs: Any,
+    ):
+        if not outcomes:
+            raise ValueError(
+                "ParallelResponseParsingError requires at least one outcome"
+            )
+        self.outcomes: list[ToolCallOutcome] = list(outcomes)
+        rejected = [outcome for outcome in outcomes if outcome.rejected]
+        summary = summarize_parallel_outcomes(outcomes)
+        message = (
+            f"{len(rejected)} of {len(outcomes)} parallel tool call(s) could not "
+            f"be parsed:\n{summary}"
+        )
+        super().__init__(message, *args, mode=mode, raw_response=raw_response, **kwargs)
+
+
+def _restore_parallel_validation_error(
+    title: str,
+    line_errors: list[InitErrorDetails],
+    outcomes: list[ToolCallOutcome],
+    mode: str | None,
+    raw_response: Any | None,
+) -> ParallelValidationError:
+    error = ParallelValidationError.from_exception_data(title, line_errors)
+    error.outcomes = outcomes
+    error.mode = mode
+    error.raw_response = raw_response
+    return error
+
+
+def build_parallel_validation_error(
+    outcomes: list[ToolCallOutcome],
+    *,
+    mode: str | None = None,
+    raw_response: Any | None = None,
+) -> ParallelValidationError:
+    """Build a Pydantic validation error preserving per-call outcomes.
+
+    Pydantic's ``ValidationError`` is implemented in Rust and cannot be
+    subclassed with a custom ``__init__``, so the aggregate error is built
+    through :meth:`ValidationError.from_exception_data` and then annotated
+    with the parallel outcome metadata. Each rejected call's field errors are
+    prefixed with its response index and tool name. A custom ``__reduce__``
+    keeps the outcome metadata intact across pickle/copy round-trips (the
+    Rust base class's default reduce drops dynamic attributes).
+    """
+    if not outcomes:
+        raise ValueError("ParallelValidationError requires at least one outcome")
+
+    line_errors: list[InitErrorDetails] = []
+    for outcome in outcomes:
+        if outcome.accepted:
+            continue
+        location: tuple[Any, ...] = (outcome.index,)
+        if outcome.name:
+            location = (outcome.index, outcome.name)
+        error = outcome.error
+        if isinstance(error, PydanticValidationError):
+            for detail in error.errors():
+                merged = {**detail, "loc": (*location, *detail.get("loc", ()))}
+                line_errors.append(cast(InitErrorDetails, merged))
+        else:  # pragma: no cover - defensive, non-pydantic failures use the other type
+            line_errors.append(
+                {
+                    "type": "value_error",
+                    "loc": location,
+                    "input": None,
+                    "ctx": {"error": error},
+                }
+            )
+
+    title = "parallel_tool_calls"
+    if mode:
+        title = f"{title}_{mode}"
+    error = ParallelValidationError.from_exception_data(title, line_errors)
+    error.outcomes = list(outcomes)
+    error.mode = mode
+    error.raw_response = raw_response
+    stored_outcomes = list(outcomes)
+    error.__reduce__ = cast(  # type: ignore[method-assign]
+        Any,
+        lambda: (
+            _restore_parallel_validation_error,
+            (title, line_errors, stored_outcomes, mode, raw_response),
+        ),
+    )
+    return error
 
 
 class MultimodalError(ValueError, InstructorError):

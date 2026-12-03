@@ -41,7 +41,6 @@ from instructor.v2.dsl.parallel import (
     ParallelBase as ParallelBase,
     ParallelModel,
     handle_parallel_model,
-    model_for_tool_name,
 )
 from instructor.v2.dsl.simple_type import AdapterBase as AdapterBase
 from instructor.v2.core.json import (
@@ -121,6 +120,21 @@ def reask_xai_tools(
         "content": str(response),
     }
     kwargs["messages"].append(assistant_msg)
+
+    tool_calls = getattr(response, "tool_calls", None) or []
+    from instructor.v2.dsl.parallel import get_parallel_outcomes
+
+    outcomes = get_parallel_outcomes(exception)
+    if outcomes is not None and tool_calls:
+        # Attribute one result per parallel call: accepted calls are confirmed,
+        # rejected calls carry their own error. Kept as OpenAI-style tool
+        # messages so _convert_messages maps each one to chat.tool_result.
+        from instructor.v2.dsl.parallel import openai_parallel_reask_messages
+
+        kwargs["messages"].extend(
+            openai_parallel_reask_messages(tool_calls, exception, outcomes)
+        )
+        return kwargs
 
     reask_msg = {
         "role": "user",
@@ -499,29 +513,22 @@ class XAIParallelToolsHandler(XAIHandlerBase):
             cast(Any, response_model)
         ).registry
 
-        results = []
-        for tool_call in getattr(response, "tool_calls", []) or []:
-            name = tool_call.function.name
-            args = tool_call.function.arguments
-            if isinstance(args, dict):
-                args = json.dumps(args)
-            model_class = model_for_tool_name(
-                type_registry,
-                name,
-                mode=self.mode,
-                raw_response=response,
-            )
-            results.append(
-                self._finalize_parsed_result(
-                    model_class,
-                    response,
-                    model_class.model_validate_json(
-                        args,
-                        context=validation_context,
-                        strict=strict,
-                    ),
-                )
-            )
+        from instructor.v2.dsl.parallel import validate_parallel_calls
+
+        outcomes = validate_parallel_calls(
+            registry=type_registry,
+            calls=getattr(response, "tool_calls", []) or [],
+            extract=lambda tool_call: (
+                getattr(tool_call, "id", None),
+                tool_call.function.name,
+                tool_call.function.arguments,
+            ),
+            mode=self.mode,
+            raw_response=response,
+            validation_context=validation_context,
+            strict=strict,
+        )
+        results = [outcome.result for outcome in outcomes]
         return iter(results)
 
 
