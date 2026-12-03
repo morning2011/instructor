@@ -6,9 +6,10 @@ instead of v1's process_response.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -111,12 +112,102 @@ def _finalize_parsed_response(
 def _replay_first_partial(
     first: Any, stream: Generator[Any, None, None]
 ) -> Generator[Any, None, None]:
+    """Replay the one item already pulled from a sync streaming parser.
+
+    The leading ``None`` is an internal prime consumed by the retry loop so the
+    wrapper frame is entered before the stream is returned to the caller. This
+    matters when the caller closes the generator before iterating: a
+    not-yet-started generator's ``close()`` does not run its ``finally`` block,
+    whereas the primed wrapper closes the underlying parser/stream.
+    """
     try:
         yield None  # The retry loop primes cleanup before returning the stream.
         yield first
         yield from stream
     finally:
         stream.close()
+
+
+async def _replay_async_first_partial(
+    first: Any, stream: AsyncGenerator[Any, None]
+) -> AsyncGenerator[Any, None]:
+    """Async mirror of :func:`_replay_first_partial`."""
+    try:
+        yield None  # The retry loop consumes this prime before returning.
+        yield first
+        async for item in stream:
+            yield item
+    finally:
+        close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+        if callable(close):
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+
+def _is_partial_stream_model(response_model: Any) -> bool:
+    """Whether ``response_model`` is a ``Partial`` streaming model.
+
+    ``Partial`` streams snapshot the accumulated JSON on every chunk and run
+    full validation once the root object is complete; their first item is
+    produced (and can fail validation) inside the retry attempt, so it is
+    primed here. ``Iterable`` streams validate each completed task during
+    iteration and keep their own lazy-delivery contract.
+    """
+    return isinstance(response_model, type) and issubclass(response_model, PartialBase)
+
+
+def _prime_sync_stream(parsed: Any, *, stream: bool, response_model: Any) -> Any:
+    """Pull the first streamed Partial item inside the current retry attempt.
+
+    Streaming parsers validate lazily during iteration. Consuming the first
+    item here moves any parse/validation failure that occurs *before the first
+    object is delivered* into the surrounding retry bookkeeping: the failed
+    attempt is recorded, the reask handler runs, and the request is retried
+    with the same semantics as a non-streaming parse failure.
+
+    When the first item is produced successfully it is handed back through a
+    replay wrapper that yields it exactly once and then delegates to the
+    remaining stream. Errors raised after that point happen during the caller's
+    iteration (objects have already been delivered) and are not retried or
+    replayed.
+    """
+    if not stream or not inspect.isgenerator(parsed):
+        return parsed
+    if not _is_partial_stream_model(response_model):
+        return parsed
+
+    try:
+        first = next(parsed)
+    except StopIteration:
+        # The stream produced no items. The exhausted parser has already run
+        # its own cleanup (which closes the underlying provider stream).
+        return parsed
+
+    replay = _replay_first_partial(first, parsed)
+    # Consume the wrapper's internal prime so its try/finally is active.
+    next(replay)
+    return replay
+
+
+async def _prime_async_stream(parsed: Any, *, stream: bool, response_model: Any) -> Any:
+    """Async mirror of :func:`_prime_sync_stream` with identical semantics."""
+    if not stream or not inspect.isasyncgen(parsed):
+        return parsed
+    if not _is_partial_stream_model(response_model):
+        return parsed
+
+    try:
+        first = await parsed.__anext__()
+    except StopAsyncIteration:
+        # Empty stream; the exhausted async parser ran its cleanup.
+        return parsed
+
+    replay = _replay_async_first_partial(first, parsed)
+    # Consume the wrapper's internal prime so an early ``aclose()`` by the
+    # caller still propagates cleanup to the underlying provider stream.
+    await replay.__anext__()
+    return replay
 
 
 def _initialize_usage(provider: Provider | Mode) -> Any:
@@ -282,23 +373,15 @@ def retry_sync_v2(
                         stream=stream,
                         is_async=False,
                     )
-                    if (
-                        stream
-                        and isinstance(parsed, Generator)
-                        and isinstance(response_model, type)
-                        and issubclass(response_model, PartialBase)
-                    ):
-                        # Retry before exposing a snapshot. Replaying a stream
-                        # after delivery would duplicate the caller's output.
-                        try:
-                            first = next(parsed)
-                        except StopIteration:
-                            pass
-                        else:
-                            replay = _replay_first_partial(first, parsed)
-                            # Enter cleanup even if closed before iteration.
-                            next(replay)
-                            parsed = replay
+                    # Prime the first streamed item before exposing the stream.
+                    # A failure before the first delivered object is caught by
+                    # the retry handlers below; a delivered item is replayed
+                    # exactly once and never re-sent on a later retry.
+                    parsed = _prime_sync_stream(
+                        parsed,
+                        stream=bool(stream),
+                        response_model=response_model,
+                    )
                     logger.debug(
                         f"Successfully parsed response on attempt "
                         f"{attempt.retry_state.attempt_number}"
@@ -602,6 +685,16 @@ async def retry_async_v2(
                         strict=strict,
                         stream=stream,
                         is_async=True,
+                    )
+                    # Mirror the sync path: consume the first streamed item so
+                    # pre-delivery parse failures enter the normal retry loop
+                    # and record failed attempts, while the primed item is
+                    # replayed once and the underlying stream is closed on
+                    # early close, exhaustion, or error.
+                    parsed = await _prime_async_stream(
+                        parsed,
+                        stream=bool(stream),
+                        response_model=response_model,
                     )
                     logger.debug(
                         f"Successfully parsed response on attempt "

@@ -10,6 +10,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 ## [Unreleased]
 
 ### Fixed
+- **Streaming retries**: `Partial` streams now prime the first snapshot inside the retry attempt on both sync and async paths, so a parse/validation failure before the first object is delivered enters the normal retry loop, records `FailedAttempt` entries and emits `parse:error` hooks instead of escaping during caller iteration with no unified retry result. The primed object is replayed exactly once; failures after delivery propagate to the caller without replay or another request. Sync and async share the same lifecycle, and the underlying provider stream is closed on success, early `close()`/`aclose()`, exhaustion, and mid-stream failure.
 - **CLI**: `instructor files download` uses `files.content` and writes raw bytes; `files list` reads every page; `files delete` and `jobs cancel` exit nonzero on failure. ([#2979](https://github.com/567-labs/instructor/issues/2979), [#2984](https://github.com/567-labs/instructor/issues/2984))
 - **CLI (Anthropic batch)**: `batch download-file` and `batch results` keep the existing file when the result stream fails.
 - **Batch (OpenAI)**: Result downloads replace the destination atomically, in-memory uploads are named `batch.jsonl`, cancelled batches return partial results, and stopped batches with no finished requests return immediately. ([#3008](https://github.com/567-labs/instructor/issues/3008), [#2996](https://github.com/567-labs/instructor/issues/2996))
